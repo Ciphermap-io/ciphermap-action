@@ -167,6 +167,19 @@ CipherMap supports **both** native OWASP Dependency-Track `v5.x` (`Hyades` `cryp
 
 ---
 
-## 5. Shift-Left Companion: Local `stdio` MCP Referee (`Claude Code`, `Cursor`, `Windsurf`)
+## 5. Upgrade External CBOMs (CycloneDX 1.4-1.6 to 1.7)
+
+In addition to generating CBOMs directly from source scans, the CipherMap CLI can ingest existing **CycloneDX `1.4`, `1.5`, or `1.6`** CBOMs (e.g., IBM `cbomkit`, Aqua Trivy, Anchore Syft CycloneDX, or Syft native JSON) and transform/upgrade them into schema-validated **CycloneDX `1.7` (ECMA-424)** — migrating legacy `crypto-asset` / `curve` fields to `cryptographic-asset` / `ellipticCurve` and enriching canonical NIST OIDs and `algorithmFamily` metadata:
+
+```bash
+"${CIPHERMAP_EXECUTABLE:-ciphermap}" cbom \
+  --offline \
+  --import-external legacy-cbom-1.6.json \
+  --output upgraded-cbom-1.7.json
+```
+
+---
+
+## 6. Shift-Left Companion: Local `stdio` MCP Referee (`Claude Code`, `Cursor`, `Windsurf`)
 
 Pair this CI gate with [`Ciphermap-io/ciphermap-mcp`](https://github.com/Ciphermap-io/ciphermap-mcp) (`io.github.Ciphermap-io/ciphermap-mcp` on the Official MCP Registry) and `ciphermap immunity emit-agent-rules` so AI coding assistants never introduce Round-3 `kyber768` drafts, `RSA-2048`/`SHA-1` regressions, or Trojan Unicode `.cursorrules` / `CLAUDE.md` configs (`IMM-AICFG-001`) before opening a PR.
