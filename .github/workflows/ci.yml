@@ -10,11 +10,11 @@ permissions:
   contents: read
 
 jobs:
-  validate:
-    name: Validate action.yml & Composite Shell Steps
+  lint:
+    name: Validate action.yml, ShellCheck & Python AST
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate GitHub Marketplace Metadata & Composite Steps
         run: |
@@ -27,13 +27,18 @@ jobs:
             abort("Invalid branding") unless doc.dig("branding", "icon") == "shield" && doc.dig("branding", "color") == "purple"
             abort("Must be composite") unless doc.dig("runs", "using") == "composite"
             steps = doc.dig("runs", "steps") || []
-            abort("Expected >= 5 composite steps") if steps.length < 5
+            abort("Expected >= 7 composite steps (got #{steps.length})") if steps.length < 7
+            cli_ver = doc.dig("inputs", "cli-version", "default").to_s
+            abort("Expected cli-version v1.0.7 (got #{cli_ver})") unless cli_ver == "v1.0.7"
             sha_default = doc.dig("inputs", "installer-sha256", "default").to_s
             abort("Invalid 64-hex installer-sha256 default") unless sha_default.match?(/\A[0-9a-f]{64}\z/)
-            puts "Validated #{doc["name"]} (#{desc.length}/125 chars, #{steps.length} steps)"
+            steps.select { |s| s["uses"] }.each do |s|
+              abort("Unpinned uses action: #{s["uses"]}") unless s["uses"].match?(/@[0-9a-f]{40}\z/)
+            end
+            puts "Validated #{doc["name"]} (#{desc.length}/125 chars, #{steps.length} steps, cli=#{cli_ver}, all uses SHA-pinned)"
           '
 
-      - name: Run Bash Syntax & ShellCheck Error Gate on All Composite Steps
+      - name: Run Bash Syntax, ShellCheck & Python AST Gate on All Composite Steps
         run: |
           tmpdir="$(mktemp -d)"
           ruby -ryaml -e '
@@ -49,48 +54,316 @@ jobs:
             bash -n "$f"
           done
           shellcheck -S error "$tmpdir"/step_*.sh
+          python3 - "$tmpdir" <<'PY'
+          import ast, glob, os, re, sys
+          checked = 0
+          for p in sorted(glob.glob(os.path.join(sys.argv[1], "step_*.sh"))):
+              txt = open(p, encoding="utf-8").read()
+              for m in re.finditer(r"<<'PYEOF'\n(.*?)\nPYEOF", txt, re.DOTALL):
+                  ast.parse(m.group(1), filename=p)
+                  checked += 1
+          assert checked >= 3, f"Expected >=3 embedded Python blocks, found {checked}"
+          print(f"Python AST verified for {checked} embedded script blocks.")
+          PY
           rm -rf "$tmpdir"
 
-      - name: Execute Composite Steps End-to-End Against Stderr-Version Binary
+  e2e:
+    name: Composite E2E (${{ matrix.os }})
+    needs: lint
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Execute All Composite Steps End-to-End (v1.0.7, Monorepo Rebase, Drift, Annotations, PR Comment Origin)
+        shell: bash
         run: |
-          mkdir -p "$HOME/.local/bin"
-          cat > "$HOME/.local/bin/ciphermap" <<'MOCK'
+          set -euo pipefail
+          py_bin=""
+          for cand in python3 python; do
+            if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 7) else 1)' >/dev/null 2>&1; then
+              py_bin="$cand"
+              break
+            fi
+          done
+          test -n "$py_bin"
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+          fake_home="$work/home"
+          dev_home="$work/devhome"
+          is_win=0
+          exe_suffix=""
+          case "$(uname -s)" in
+            MINGW*|MSYS*|CYGWIN*) is_win=1; exe_suffix=".exe" ;;
+          esac
+          mkdir -p "$fake_home/.local/bin" "$dev_home/.local/bin" "$work/services/payments" "$work/.github/workflows"
+
+          # Build a real native Go binary on Windows (so Win32 CreateProcessW + cygpath -w are tested for real)
+          # or use a fast bash mock on Unix/macOS.
+          if [ "$is_win" -eq 1 ]; then
+            cat > "$work/mock_cli.go" <<'GOEOF'
+          package main
+          import (
+            "fmt"
+            "os"
+          )
+          const sarifDoc = `{
+            "version": "2.1.0",
+            "runs": [{
+              "tool": { "driver": { "name": "CipherMap", "version": "v1.0.7" } },
+              "invocations": [{ "executionSuccessful": true }],
+              "properties": {
+                "ciphermapProvenance": { "source_inputs": { "total_scanned_files": 42, "successfully_scanned_files": 42 } },
+                "ciphermapAssessment": { "grade": "D", "risk_density": 0.425, "coverage_status": "complete", "is_capped": true, "cap_reason": "CRITICAL finding present", "uncapped_grade": "A", "projected_grade": "B" }
+              },
+              "results": [
+                {
+                  "ruleId": "PQC-GO-AST-001",
+                  "level": "error",
+                  "message": { "text": "[CRITICAL] Legacy RSA-1024 key generation <script>alert(1)</script>" },
+                  "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "rsa.go" }, "region": { "startLine": 18 } } }]
+                },
+                {
+                  "ruleId": "PQC-GO-AST-002",
+                  "level": "error",
+                  "message": { "text": "[HIGH] Classical ECDSA P-256 signing key [evil](https://evil.test)" },
+                  "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "my%20jwt.go" }, "region": { "startLine": 44 } } }]
+                }
+              ]
+            }]
+          }`
+          func main() {
+            if len(os.Args) < 2 { return }
+            cmd := os.Args[1]
+            args := os.Args[2:]
+            switch cmd {
+            case "version":
+              fmt.Fprintln(os.Stderr, "CipherMap Version v1.0.7")
+            case "scan":
+              out := "ciphermap.sarif"
+              for i := 0; i < len(args)-1; i++ {
+                if args[i] == "-o" { out = args[i+1] }
+              }
+              _ = os.WriteFile(out, []byte(sarifDoc), 0o644)
+            case "cbom":
+              out, html, seenTarget := "cbom.cdx.json", "", false
+              for i := 0; i < len(args); i++ {
+                if args[i] == "-o" && i+1 < len(args) { out = args[i+1]; i++ } else if args[i] == "--html" && i+1 < len(args) { html = args[i+1]; i++ } else if args[i] == "--target" && i+1 < len(args) { seenTarget = true; i++ }
+              }
+              if !seenTarget { os.Exit(2) }
+              _ = os.WriteFile(out, []byte(`{"bomFormat":"CycloneDX","specVersion":"1.7","components":[{"name":"rsa-1024"}]}`), 0o644)
+              if html != "" { _ = os.WriteFile(html, []byte("<html>cbom</html>"), 0o644) }
+            case "report":
+              out, isDrift, isSLA, seenTarget := "ciphermap-eu-nis2.json", false, false, false
+              for i := 0; i < len(args); i++ {
+                if args[i] == "-o" && i+1 < len(args) { out = args[i+1]; i++ } else if args[i] == "--baseline" { isDrift = true; i++ } else if args[i] == "--vendor-sla" { isSLA = true } else if args[i] == "--target" && i+1 < len(args) { seenTarget = true; i++ }
+              }
+              if !seenTarget { os.Exit(2) }
+              if isDrift {
+                _ = os.WriteFile(out, []byte(`{"status": "REGRESSED", "net_new_findings": [{"id": "1"}], "resolved_findings": []}`), 0o644)
+              } else if isSLA {
+                _ = os.WriteFile(out, []byte(`{"status": "APPROVED"}`), 0o644)
+              } else {
+                _ = os.WriteFile(out, []byte(`{"framework": "eu-nis2"}`), 0o644)
+              }
+            }
+          }
+          GOEOF
+            go build -o "$fake_home/.local/bin/ciphermap.exe" "$work/mock_cli.go"
+            cat > "$work/mock_dev.go" <<'GOEOF'
+          package main
+          import "fmt"
+          func main() { fmt.Println("CipherMap Version v1.0.7 (DEVELOPMENT BUILD; paid licences disabled)") }
+          GOEOF
+            go build -o "$dev_home/.local/bin/ciphermap.exe" "$work/mock_dev.go"
+          else
+            cat > "$fake_home/.local/bin/ciphermap" <<'MOCK'
           #!/usr/bin/env bash
-          if [ "${1:-}" = "version" ]; then
-            echo "CipherMap Version v1.0.6" >&2
+          set -euo pipefail
+          cmd="${1:-}"
+          shift || true
+          if [ "$cmd" = "version" ]; then
+            echo "CipherMap Version v1.0.7" >&2
             exit 0
           fi
-          if [ "${1:-}" = "scan" ]; then
-            echo '{"version":"2.1.0","runs":[]}' > ciphermap.sarif
+          if [ "$cmd" = "scan" ]; then
+            out=""
+            while [ $# -gt 0 ]; do
+              if [ "$1" = "-o" ]; then out="$2"; shift 2; continue; fi
+              shift
+            done
+            cat > "${out:-ciphermap.sarif}" <<'SARIF'
+          {
+            "version": "2.1.0",
+            "runs": [{
+              "tool": { "driver": { "name": "CipherMap", "version": "v1.0.7" } },
+              "invocations": [{ "executionSuccessful": true }],
+              "properties": {
+                "ciphermapProvenance": { "source_inputs": { "total_scanned_files": 42, "successfully_scanned_files": 42 } },
+                "ciphermapAssessment": { "grade": "D", "risk_density": 0.425, "coverage_status": "complete", "is_capped": true, "cap_reason": "CRITICAL finding present", "uncapped_grade": "A", "projected_grade": "B" }
+              },
+              "results": [
+                {
+                  "ruleId": "PQC-GO-AST-001",
+                  "level": "error",
+                  "message": { "text": "[CRITICAL] Legacy RSA-1024 key generation <script>alert(1)</script>" },
+                  "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "rsa.go" }, "region": { "startLine": 18 } } }]
+                },
+                {
+                  "ruleId": "PQC-GO-AST-002",
+                  "level": "error",
+                  "message": { "text": "[HIGH] Classical ECDSA P-256 signing key [evil](https://evil.test)" },
+                  "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "my%20jwt.go" }, "region": { "startLine": 44 } } }]
+                }
+              ]
+            }]
+          }
+          SARIF
             exit 0
           fi
-          if [ "${1:-}" = "cbom" ]; then
-            echo '{"bomFormat":"CycloneDX","specVersion":"1.7"}' > cbom.cdx.json
+          if [ "$cmd" = "cbom" ]; then
+            out=""; html=""; seen_target=0
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                -o) out="$2"; shift 2 ;;
+                --html) html="$2"; shift 2 ;;
+                --target) seen_target=1; shift 2 ;;
+                *) shift ;;
+              esac
+            done
+            test "$seen_target" -eq 1
+            echo '{"bomFormat":"CycloneDX","specVersion":"1.7","components":[{"name":"rsa-1024"}]}' > "${out:-cbom.cdx.json}"
+            if [ -n "$html" ]; then echo "<html>cbom</html>" > "$html"; fi
+            exit 0
+          fi
+          if [ "$cmd" = "report" ]; then
+            out=""; is_drift=0; is_sla=0; seen_target=0
+            while [ $# -gt 0 ]; do
+              case "$1" in
+                -o) out="$2"; shift 2 ;;
+                --baseline) is_drift=1; shift 2 ;;
+                --vendor-sla) is_sla=1; shift ;;
+                --target) seen_target=1; shift 2 ;;
+                *) shift ;;
+              esac
+            done
+            test "$seen_target" -eq 1
+            if [ "$is_drift" -eq 1 ]; then
+              echo '{"status": "REGRESSED", "net_new_findings": [{"id": "1"}], "resolved_findings": []}' > "${out:-ciphermap-drift.json}"
+            elif [ "$is_sla" -eq 1 ]; then
+              echo '{"status": "APPROVED"}' > "${out:-ciphermap-vendor-sla.json}"
+            else
+              echo '{"framework": "eu-nis2"}' > "${out:-ciphermap-eu-nis2.json}"
+            fi
             exit 0
           fi
           exit 0
           MOCK
-          chmod +x "$HOME/.local/bin/ciphermap"
+            chmod +x "$fake_home/.local/bin/ciphermap"
+            cat > "$dev_home/.local/bin/ciphermap" <<'DEVMOCK'
+          #!/usr/bin/env bash
+          echo "CipherMap Version v1.0.7 (DEVELOPMENT BUILD; paid licences disabled)"
+          DEVMOCK
+            chmod +x "$dev_home/.local/bin/ciphermap"
+          fi
 
-          work="$(mktemp -d)"
-          ruby -ryaml -e '
-            doc = YAML.load_file("action.yml")
-            steps = doc.dig("runs", "steps")
-            File.write(ARGV[0] + "/s0.sh", steps[0]["run"])
-            File.write(ARGV[0] + "/s1.sh", steps[1]["run"])
-            File.write(ARGV[0] + "/s4.sh", steps[4]["run"])
-          ' "$work"
-          export GITHUB_PATH="$work/gh_path" GITHUB_ENV="$work/gh_env" GITHUB_OUTPUT="$work/gh_out"
-          touch "$GITHUB_PATH" "$GITHUB_ENV" "$GITHUB_OUTPUT"
-          export CM_CLI_VERSION="v1.0.6"
-          export CM_INSTALLER_SHA256="f28b1bb75700bdff32867ddb3b61857bed421aa8cc088c4e665f4fbc3017c797"
+          "$py_bin" - "$work" <<'PY'
+          import os, subprocess, sys
+          try:
+              import yaml
+              doc = yaml.safe_load(open("action.yml", encoding="utf-8"))
+              for i, st in enumerate(doc["runs"]["steps"]):
+                  if st.get("run"):
+                      open(os.path.join(sys.argv[1], f"s{i}.sh"), "w", encoding="utf-8", newline="\n").write(st["run"])
+          except ImportError:
+              subprocess.check_call(["ruby", "-ryaml", "-e", 'YAML.load_file("action.yml").dig("runs","steps").each_with_index{|s,i| File.binwrite(File.join(ARGV[0],"s#{i}.sh"), s["run"]) if s["run"]}', sys.argv[1]])
+          PY
+
+          export HOME="$fake_home"
+          export GITHUB_PATH="$work/gh_path" GITHUB_ENV="$work/gh_env" GITHUB_OUTPUT="$work/gh_out" GITHUB_STEP_SUMMARY="$work/gh_summary.md"
+          touch "$GITHUB_PATH" "$GITHUB_ENV" "$GITHUB_OUTPUT" "$GITHUB_STEP_SUMMARY"
+
+          # Step 0: Install (prebaked exact version match; zero outbound calls even if OIDC env set)
+          export CM_CLI_VERSION="v1.0.7"
+          export CM_INSTALLER_SHA256="ee84932689d074d692a3aaec1352d7a3069f35c0d11c3b1c88cb6862fd0938cf"
           export CM_LICENSE_KEY=""
+          export ACTIONS_ID_TOKEN_REQUEST_URL="https://invalid.local/oidc"
+          export ACTIONS_ID_TOKEN_REQUEST_TOKEN="dummy"
           (cd "$work" && bash s0.sh)
-          set -a
-          source "$GITHUB_ENV"
-          set +a
-          export CM_FAIL_ON="high" CM_TARGET="cnsa-2.0" CM_SARIF_FILE="ciphermap.sarif" CM_INCLUDE_ARCHIVES="false" CM_EXTRA_ARGS=""
+          unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          # Parse GITHUB_ENV verbatim (never `source`, which corrupts Windows backslashes)
+          while IFS='=' read -r k v; do
+            if [ -n "$k" ]; then export "${k}=${v}"; fi
+          done < "$GITHUB_ENV"
+          test -n "${CIPHERMAP_EXECUTABLE:-}"
+
+          # Step 0 negative test: DEVELOPMENT BUILD banner MUST be rejected (anchored grep -Fx)
+          if (cd "$work" && HOME="$dev_home" CM_INSTALLER_SHA256="not-hex" bash s0.sh 2>/dev/null); then
+            echo "FAIL: DEVELOPMENT BUILD should not satisfy prebaked exact version match" >&2
+            exit 1
+          fi
+
+          # Step 1a: Dot-directory (.github/workflows) MUST preserve leading dot when rebasing SARIF
+          export CM_PATH=".github/workflows" CM_FAIL_ON="high" CM_TARGET="cnsa-2.0" CM_DIFF_ONLY="false" CM_DIFF_BASE="" CM_EXCLUDE_VENDORED="true" CM_SARIF_FILE="dot.sarif" CM_INCLUDE_ARCHIVES="false" CM_EXTRA_ARGS=""
+          (cd "$work" && bash s1.sh && test -s dot.sarif)
+          grep -q '"uri": ".github/workflows/rsa.go"' "$work/dot.sarif"
+
+          # Step 1b: Monorepo path + diff-only + exclude-vendored -> must rebase SARIF URIs to services/payments/...
+          export CM_PATH="services/payments" CM_DIFF_ONLY="true" CM_DIFF_BASE="origin/main" CM_SARIF_FILE="ciphermap.sarif"
           (cd "$work" && bash s1.sh && test -s ciphermap.sarif)
-          export CM_CBOM_FILE="cbom.cdx.json" CM_CBOM_SPEC_VERSION="1.7" CM_CBOM_HTML_FILE="" CM_ATTEST_SLSA="false" CM_PQC_DEVICE_KEY="" CM_COMPLIANCE_FRAMEWORK="" CM_COMPLIANCE_OUTPUT="" CM_WRAPPER_TARGET="" CM_WRAPPER_OUT_DIR="" CM_BASELINE_FILE="" CM_VENDOR_SLA="false"
-          (cd "$work" && bash s4.sh && test -s cbom.cdx.json)
-          rm -rf "$work" "$HOME/.local/bin/ciphermap"
+          grep -q '"uri": "services/payments/rsa.go"' "$work/ciphermap.sarif"
+          grep -q '"uri": "services/payments/my%20jwt.go"' "$work/ciphermap.sarif"
+
+          # Negative input validation tests
+          if (cd "$work" && CM_PATH="-rf" bash s1.sh 2>/dev/null); then exit 1; fi
+          if (cd "$work" && CM_DIFF_ONLY="false" CM_DIFF_BASE="origin/main" bash s1.sh 2>/dev/null); then exit 1; fi
+
+          # Step 2 (s2.sh): SARIF exists + invalid wait-for-processing rejected
+          export CM_SARIF_WAIT="false"
+          (cd "$work" && bash s2.sh)
+          grep -q "^exists=true$" "$GITHUB_OUTPUT"
+          if (cd "$work" && CM_SARIF_WAIT="maybe" bash s2.sh 2>/dev/null); then exit 1; fi
+
+          # Step 4 (s4.sh): CBOM 1.7 + HTML + eu-nis2 + target propagation + regressed drift must exit 1
+          export CM_CBOM_FILE="cbom.cdx.json" CM_CBOM_SPEC_VERSION="1.7" CM_CBOM_HTML_FILE="cbom.html" CM_ATTEST_SLSA="false" CM_PQC_DEVICE_KEY="" CM_COMPLIANCE_FRAMEWORK="eu-nis2" CM_COMPLIANCE_OUTPUT="" CM_WRAPPER_TARGET="" CM_WRAPPER_OUT_DIR="" CM_BASELINE_FILE="base.json" CM_VENDOR_SLA="true"
+          set +e
+          (cd "$work" && bash s4.sh)
+          ev_rc=$?
+          set -e
+          test "$ev_rc" -eq 1
+          test -s "$work/cbom.cdx.json"
+          test -s "$work/cbom.html"
+          test -s "$work/ciphermap-eu-nis2.json"
+          grep -q "^drift-file=ciphermap-drift.json$" "$GITHUB_OUTPUT"
+          grep -q "^vendor-sla-file=ciphermap-vendor-sla.json$" "$GITHUB_OUTPUT"
+
+          # Step 5 (s5.sh): Verify rebased unquoted annotations, Failed gate on drift, sanitized HTML/links, scoped marker & outputs
+          export CM_SARIF_CATEGORY="payments-svc" CM_ANNOTATE_PR="true" CM_SCAN_OUTCOME="success" CM_EVIDENCE_OUTCOME="failure"
+          ann_out="$(cd "$work" && bash s5.sh)"
+          grep -q "::error file=services/payments/rsa.go,line=18,title=CipherMap PQC-GO-AST-001::" <<< "$ann_out"
+          grep -q "::error file=services/payments/my jwt.go,line=44,title=CipherMap PQC-GO-AST-002::" <<< "$ann_out"
+          grep -q "<!-- ciphermap-pqc-summary:payments-svc -->" "$GITHUB_STEP_SUMMARY"
+          grep -q "Failed gate (PQC Drift \`REGRESSED\`)" "$GITHUB_STEP_SUMMARY"
+          grep -q "&lt;script&gt;alert(1)&lt;/script&gt;" "$GITHUB_STEP_SUMMARY"
+          ! grep -q "<script>" "$GITHUB_STEP_SUMMARY"
+          grep -q "^grade=D$" "$GITHUB_OUTPUT"
+          grep -q "^findings-total=2$" "$GITHUB_OUTPUT"
+          grep -q "^findings-critical=1$" "$GITHUB_OUTPUT"
+          grep -q "^findings-high=1$" "$GITHUB_OUTPUT"
+
+          # Step 6 (s6.sh): Verify spoofed GITHUB_API_URL origin is rejected cleanly without leaking token
+          export CM_GITHUB_TOKEN="ghs_dummy_token"
+          export CM_GITHUB_SERVER_URL="https://github.com"
+          export CM_GITHUB_API_URL="https://evil.example.com"
+          export CM_GITHUB_REPOSITORY="Ciphermap-io/ciphermap-action"
+          export CM_PR_NUMBER="1"
+          export CM_SUMMARY_FILE="$GITHUB_STEP_SUMMARY"
+          export CM_COMMENT_MARKER="<!-- ciphermap-pqc-summary:payments-svc -->"
+          pr_out="$(cd "$work" && bash s6.sh)"
+          grep -q "does not match public github.com origin" <<< "$pr_out"
+
+          echo "All v1.0.7 composite action E2E assertions passed on $(uname -s)."
